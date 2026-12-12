@@ -1,0 +1,950 @@
+import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { createQueuedMockSupabase } from '@/tests/helpers'
+import { removeWebshopOrders, upsertWebshopOrders } from '../ingest'
+import type { WebshopOrderUpsert } from '../types'
+import type { SupabaseClient } from '@supabase/supabase-js'
+
+vi.mock('@/lib/currency/riksbanken', () => ({
+  fetchExchangeRate: vi.fn(async (currency: string) =>
+    currency === 'SEK'
+      ? { currency, rate: 1, date: '2026-08-01' }
+      : currency === 'EUR'
+        ? { currency, rate: 11.5, date: '2026-08-01' }
+        : null,
+  ),
+}))
+
+const COMPANY = 'company-1'
+const USER = 'user-1'
+
+function makeUpsert(overrides: Partial<WebshopOrderUpsert> = {}): WebshopOrderUpsert {
+  return {
+    platform: 'woocommerce',
+    store_scope: 'butik.example.se',
+    store_label: 'Butiken',
+    connection_id: 'conn-1',
+    row_type: 'order',
+    parent_external_id: null,
+    external_id: 'woo_butik.example.se_order_1001',
+    platform_order_id: '1001',
+    order_number: '1001',
+    status: 'processing',
+    is_paid: true,
+    order_date: '2026-08-01',
+    paid_date: '2026-08-01',
+    currency: 'SEK',
+    total: 500,
+    total_tax: 100,
+    vat_breakdown: [{ rate: 25, net: 400, tax: 100 }],
+    line_items: [],
+    customer_name: 'Test Person',
+    customer_company: null,
+    customer_email: 'test@example.se',
+    customer_orgnr: null,
+    customer_country: 'SE',
+    payment_method: 'swish',
+    payment_method_title: 'Swish',
+    gateway_reference: null,
+    refunded_total: 0,
+    ...overrides,
+  }
+}
+
+function existingRow(overrides: Record<string, unknown> = {}) {
+  return {
+    id: 'row-1',
+    external_id: 'woo_butik.example.se_order_1001',
+    parent_order_id: null,
+    journal_entry_id: null,
+    invoice_id: null,
+    manually_booked_at: null,
+    legacy_transaction_id: null,
+    remote_changed_after_freeze: false,
+    total: 500,
+    total_tax: 100,
+    total_sek: 500,
+    exchange_rate: 1,
+    currency: 'SEK',
+    order_date: '2026-08-01',
+    paid_date: '2026-08-01',
+    is_paid: true,
+    payment_method: 'swish',
+    payment_method_title: 'Swish',
+    gateway_reference: null,
+    order_number: '1001',
+    status: 'processing',
+    refunded_total: 0,
+    store_label: 'Butiken',
+    connection_id: 'conn-1',
+    customer_name: 'Test Person',
+    customer_company: null,
+    customer_email: 'test@example.se',
+    customer_orgnr: null,
+    customer_country: 'SE',
+    vat_breakdown: [{ rate: 25, net: 400, tax: 100 }],
+    line_items: [],
+    ...overrides,
+  }
+}
+
+describe('upsertWebshopOrders', () => {
+  let mock: ReturnType<typeof createQueuedMockSupabase>
+  const supabase = () => mock.supabase as unknown as SupabaseClient
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    mock = createQueuedMockSupabase()
+  })
+
+  it('inserts a new SEK order with resolved FX and no legacy link', async () => {
+    mock.enqueueMany([
+      { data: [] }, // existing webshop_orders
+      { data: [] }, // legacy transactions
+      { data: [{ id: 'new-1', external_id: 'woo_butik.example.se_order_1001' }] }, // insert
+    ])
+
+    const result = await upsertWebshopOrders(supabase(), COMPANY, USER, [makeUpsert()])
+
+    expect(result).toMatchObject({ inserted: 1, updated: 0, errors: 0, crossMarked: 0 })
+    const insertArgs = mock.findCall('webshop_orders', 'insert')
+    expect(insertArgs).toBeDefined()
+    const payload = (insertArgs![0] as Record<string, unknown>[])[0]
+    expect(payload).toMatchObject({
+      company_id: COMPANY,
+      user_id: USER,
+      external_id: 'woo_butik.example.se_order_1001',
+      total_sek: 500,
+      exchange_rate: 1,
+      legacy_transaction_id: null,
+    })
+  })
+
+  it('parents a refund to an order inserted in the same call', async () => {
+    mock.enqueueMany([
+      { data: [] }, // existing (order phase)
+      { data: [] }, // legacy (order phase)
+      { data: [{ id: 'order-id-1', external_id: 'woo_butik.example.se_order_1001' }] },
+      { data: [] }, // existing (refund phase; parent already known via knownIds)
+      { data: [] }, // legacy (refund phase)
+      { data: [{ id: 'refund-id-1', external_id: 'woo_butik.example.se_refund_77' }] },
+    ])
+
+    const refund = makeUpsert({
+      row_type: 'refund',
+      parent_external_id: 'woo_butik.example.se_order_1001',
+      external_id: 'woo_butik.example.se_refund_77',
+      platform_order_id: '77',
+      total: -500,
+      total_tax: -100,
+      refunded_total: 0,
+    })
+    const result = await upsertWebshopOrders(supabase(), COMPANY, USER, [
+      refund,
+      makeUpsert(),
+    ])
+
+    expect(result.inserted).toBe(2)
+    const inserts = mock.findCalls('webshop_orders', 'insert')
+    expect(inserts).toHaveLength(2)
+    const refundPayload = (inserts[1][0] as Record<string, unknown>[])[0]
+    expect(refundPayload).toMatchObject({
+      row_type: 'refund',
+      parent_order_id: 'order-id-1',
+    })
+  })
+
+  it('links a refund stored before its order once the order is found, though nothing else changed', async () => {
+    const refundExternalId = 'woo_butik.example.se_refund_77'
+    mock.enqueueMany([
+      {
+        data: [
+          existingRow({ id: 'refund-row', external_id: refundExternalId, parent_order_id: null, total: -500, total_tax: -100, total_sek: -500 }),
+          existingRow({ id: 'order-row' }),
+        ],
+      },
+      { data: [] }, // legacy
+      { data: null }, // update
+    ])
+    const refund = makeUpsert({
+      row_type: 'refund',
+      parent_external_id: 'woo_butik.example.se_order_1001',
+      external_id: refundExternalId,
+      platform_order_id: '77',
+      total: -500,
+      total_tax: -100,
+    })
+    const result = await upsertWebshopOrders(supabase(), COMPANY, USER, [refund])
+    expect(result).toMatchObject({ updated: 1, unchanged: 0 })
+    expect((mock.findCall('webshop_orders', 'update')![0] as Record<string, unknown>).parent_order_id).toBe('order-row')
+  })
+
+  it('cross-marks rows whose external_id already exists in the transactions feed', async () => {
+    mock.enqueueMany([
+      { data: [] },
+      { data: [{ id: 'txn-9', external_id: 'woo_butik.example.se_order_1001' }] },
+      { data: [{ id: 'new-1', external_id: 'woo_butik.example.se_order_1001' }] },
+    ])
+
+    const result = await upsertWebshopOrders(supabase(), COMPANY, USER, [makeUpsert()])
+
+    expect(result.crossMarked).toBe(1)
+    const payload = (mock.findCall('webshop_orders', 'insert')![0] as Record<string, unknown>[])[0]
+    expect(payload.legacy_transaction_id).toBe('txn-9')
+  })
+
+  it('updates an unfrozen existing row when status moves', async () => {
+    mock.enqueueMany([
+      { data: [existingRow()] },
+      { data: [] },
+      { data: null }, // update
+    ])
+
+    const result = await upsertWebshopOrders(supabase(), COMPANY, USER, [
+      makeUpsert({ status: 'completed' }),
+    ])
+
+    expect(result).toMatchObject({ inserted: 0, updated: 1, unchanged: 0 })
+    const updateArgs = mock.findCall('webshop_orders', 'update')
+    expect(updateArgs).toBeDefined()
+    expect((updateArgs![0] as Record<string, unknown>).status).toBe('completed')
+  })
+
+  it('leaves a hidden order hidden when the store sends it again, changed or not', async () => {
+    const hidden = { hidden_at: '2026-11-29T10:00:00Z', hidden_by: USER }
+    // Changed in the store: the full refresh writes the store's fields only.
+    mock.enqueueMany([{ data: [existingRow(hidden)] }, { data: [] }, { data: null }])
+    const changed = await upsertWebshopOrders(supabase(), COMPANY, USER, [
+      makeUpsert({ status: 'cancelled', total: 450, total_tax: 90, vat_breakdown: [{ rate: 25, net: 360, tax: 90 }] }),
+    ])
+    expect(changed).toMatchObject({ inserted: 0, updated: 1, errors: 0 })
+    const payload = mock.findCall('webshop_orders', 'update')![0] as Record<string, unknown>
+    expect(payload.status).toBe('cancelled')
+    expect(payload).not.toHaveProperty('hidden_at')
+    expect(payload).not.toHaveProperty('hidden_by')
+    expect(mock.findCall('webshop_orders', 'insert')).toBeUndefined()
+    expect(mock.findCall('webshop_orders', 'delete')).toBeUndefined()
+
+    // The same order again, unchanged: nothing is written at all.
+    mock.reset()
+    mock.enqueueMany([{ data: [existingRow(hidden)] }, { data: [] }])
+    const again = await upsertWebshopOrders(supabase(), COMPANY, USER, [makeUpsert()])
+    expect(again).toMatchObject({ inserted: 0, updated: 0, unchanged: 1 })
+    expect(mock.findCall('webshop_orders', 'update')).toBeUndefined()
+    expect(mock.findCall('webshop_orders', 'insert')).toBeUndefined()
+  })
+
+  it('counts an identical re-poll as unchanged without writing', async () => {
+    mock.enqueueMany([{ data: [existingRow()] }, { data: [] }])
+
+    const result = await upsertWebshopOrders(supabase(), COMPANY, USER, [makeUpsert()])
+
+    expect(result).toMatchObject({ inserted: 0, updated: 0, unchanged: 1 })
+    expect(mock.findCall('webshop_orders', 'update')).toBeUndefined()
+    expect(mock.findCall('webshop_orders', 'insert')).toBeUndefined()
+  })
+
+  it('treats jsonb-reordered keys as unchanged (Postgres does not preserve key order)', async () => {
+    // What PostgREST returns: same VALUES, different object key order than
+    // what the sync inserts. JSON.stringify comparison falsely flagged every
+    // such row as changed (and every booked row as remote-drifted).
+    mock.enqueueMany([
+      {
+        data: [
+          existingRow({
+            vat_breakdown: [{ net: 400, tax: 100, rate: 25 }],
+            line_items: [],
+          }),
+        ],
+      },
+      { data: [] },
+    ])
+
+    const result = await upsertWebshopOrders(supabase(), COMPANY, USER, [makeUpsert()])
+
+    expect(result).toMatchObject({ unchanged: 1, updated: 0, frozenFlagged: 0 })
+    expect(mock.findCall('webshop_orders', 'update')).toBeUndefined()
+  })
+
+  it('does not flag a booked row when only key order differs', async () => {
+    mock.enqueueMany([
+      {
+        data: [
+          existingRow({
+            journal_entry_id: 'je-1',
+            vat_breakdown: [{ tax: 100, rate: 25, net: 400 }],
+          }),
+        ],
+      },
+      { data: [] },
+    ])
+
+    const result = await upsertWebshopOrders(supabase(), COMPANY, USER, [makeUpsert()])
+
+    expect(result.frozenFlagged).toBe(0)
+    expect(mock.findCall('webshop_orders', 'update')).toBeUndefined()
+  })
+
+  it('does not flag a booked Shopify row when only our reading of its net moved', async () => {
+    // Same total, same tax per rate: the store did not change the order, the
+    // sync's net for the rate did (tax / rate became total less tax).
+    mock.enqueueMany([
+      {
+        data: [
+          existingRow({
+            journal_entry_id: 'je-1',
+            total: 503.21,
+            total_tax: 100.6,
+            vat_breakdown: [{ rate: 25, net: 402.4, tax: 100.6 }],
+          }),
+        ],
+      },
+      { data: [] },
+    ])
+
+    const result = await upsertWebshopOrders(supabase(), COMPANY, USER, [
+      makeUpsert({
+        platform: 'shopify',
+        total: 503.21,
+        total_tax: 100.6,
+        vat_breakdown: [{ rate: 25, net: 402.61, tax: 100.6 }],
+      }),
+    ])
+
+    expect(result.frozenFlagged).toBe(0)
+    expect(mock.findCall('webshop_orders', 'update')).toBeUndefined()
+  })
+
+  it('still flags a booked row whose store-reported net moved', async () => {
+    // WooCommerce reports its own nets: a moved net is the store's change.
+    mock.enqueueMany([
+      { data: [existingRow({ journal_entry_id: 'je-1' })] },
+      { data: [] },
+      { data: null }, // safe-field update
+    ])
+
+    const result = await upsertWebshopOrders(supabase(), COMPANY, USER, [
+      makeUpsert({ vat_breakdown: [{ rate: 25, net: 410, tax: 100 }] }),
+    ])
+
+    expect(result.frozenFlagged).toBe(1)
+  })
+
+  it('still flags a booked Shopify row whose tax for a rate moved', async () => {
+    mock.enqueueMany([
+      { data: [existingRow({ journal_entry_id: 'je-1' })] },
+      { data: [] },
+      { data: null }, // safe-field update
+    ])
+
+    const result = await upsertWebshopOrders(supabase(), COMPANY, USER, [
+      makeUpsert({ platform: 'shopify', vat_breakdown: [{ rate: 25, net: 410, tax: 90 }] }),
+    ])
+
+    expect(result.frozenFlagged).toBe(1)
+  })
+
+  it('refreshes an unbooked Shopify row whose net for a rate moved', async () => {
+    mock.enqueueMany([
+      {
+        data: [
+          existingRow({
+            total: 503.21,
+            total_tax: 100.6,
+            total_sek: 503.21,
+            vat_breakdown: [{ rate: 25, net: 402.4, tax: 100.6 }],
+          }),
+        ],
+      },
+      { data: [] },
+      { data: null }, // full refresh
+    ])
+
+    const result = await upsertWebshopOrders(supabase(), COMPANY, USER, [
+      makeUpsert({
+        platform: 'shopify',
+        total: 503.21,
+        total_tax: 100.6,
+        vat_breakdown: [{ rate: 25, net: 402.61, tax: 100.6 }],
+      }),
+    ])
+
+    expect(result.updated).toBe(1)
+    const update = mock.findCall('webshop_orders', 'update')![0] as Record<string, unknown>
+    expect(update.vat_breakdown).toEqual([{ rate: 25, net: 402.61, tax: 100.6 }])
+  })
+
+  it('flags a booked row whose financials drifted instead of updating them', async () => {
+    mock.enqueueMany([
+      { data: [existingRow({ journal_entry_id: 'je-1' })] },
+      { data: [] },
+      { data: null }, // safe-field update
+    ])
+
+    const result = await upsertWebshopOrders(supabase(), COMPANY, USER, [
+      makeUpsert({ total: 600, status: 'completed' }),
+    ])
+
+    expect(result.frozenFlagged).toBe(1)
+    const update = mock.findCall('webshop_orders', 'update')![0] as Record<string, unknown>
+    expect(update.remote_changed_after_freeze).toBe(true)
+    expect(update.status).toBe('completed')
+    expect(update).not.toHaveProperty('total')
+    expect(update).not.toHaveProperty('total_sek')
+    expect(update).not.toHaveProperty('paid_date')
+  })
+
+  it('flags a manually marked row whose financials drifted instead of updating them (#1879)', async () => {
+    mock.enqueueMany([
+      { data: [existingRow({ manually_booked_at: '2026-08-10T00:00:00Z' })] },
+      { data: [] },
+      { data: null }, // safe-field update
+    ])
+
+    const result = await upsertWebshopOrders(supabase(), COMPANY, USER, [
+      makeUpsert({ total: 600, status: 'completed' }),
+    ])
+
+    expect(result.frozenFlagged).toBe(1)
+    const update = mock.findCall('webshop_orders', 'update')![0] as Record<string, unknown>
+    expect(update.remote_changed_after_freeze).toBe(true)
+    expect(update).not.toHaveProperty('total')
+    expect(update).not.toHaveProperty('line_items')
+  })
+
+  describe('rows synced on the UTC day before the syncs read the Swedish day (#58)', () => {
+    // 2026-10-31T23:30Z is 00:30 on 1 November in Stockholm: the earlier sync
+    // stored 2026-10-31, the sync now reads 2026-11-01 from the same order.
+    const swedishDay = { order_date: '2026-11-01', paid_date: '2026-11-01' }
+    const utcDay = { order_date: '2026-10-31', paid_date: '2026-10-31' }
+
+    it('does not flag a booked row as changed in the store, and inserts no second row', async () => {
+      mock.enqueueMany([
+        { data: [existingRow({ journal_entry_id: 'je-1', ...utcDay })] },
+        { data: [] },
+      ])
+
+      const result = await upsertWebshopOrders(supabase(), COMPANY, USER, [makeUpsert(swedishDay)])
+
+      expect(result).toMatchObject({ inserted: 0, updated: 0, unchanged: 1, frozenFlagged: 0 })
+      expect(mock.findCall('webshop_orders', 'update')).toBeUndefined()
+      expect(mock.findCall('webshop_orders', 'insert')).toBeUndefined()
+    })
+
+    it('still flags a booked row whose date really moved', async () => {
+      mock.enqueueMany([
+        { data: [existingRow({ journal_entry_id: 'je-1', order_date: '2026-10-30', paid_date: '2026-10-30' })] },
+        { data: [] },
+        { data: null }, // safe-field update
+      ])
+
+      const result = await upsertWebshopOrders(supabase(), COMPANY, USER, [makeUpsert(swedishDay)])
+
+      expect(result.frozenFlagged).toBe(1)
+      const update = mock.findCall('webshop_orders', 'update')![0] as Record<string, unknown>
+      expect(update.remote_changed_after_freeze).toBe(true)
+      expect(update).not.toHaveProperty('order_date')
+    })
+
+    it('moves an unbooked row onto the Swedish day in place', async () => {
+      mock.enqueueMany([
+        { data: [existingRow(utcDay)] },
+        { data: [] },
+        { data: null }, // full refresh
+      ])
+
+      const result = await upsertWebshopOrders(supabase(), COMPANY, USER, [makeUpsert(swedishDay)])
+
+      expect(result).toMatchObject({ inserted: 0, updated: 1 })
+      const update = mock.findCall('webshop_orders', 'update')![0] as Record<string, unknown>
+      expect(update).toMatchObject(swedishDay)
+      expect(mock.findCall('webshop_orders', 'insert')).toBeUndefined()
+    })
+  })
+
+  describe('ships_nothing (#88)', () => {
+    it('stores it on insert, false when the platform does not send it', async () => {
+      mock.enqueueMany([
+        { data: [] },
+        { data: [] },
+        {
+          data: [
+            { id: 'new-1', external_id: 'a' },
+            { id: 'new-2', external_id: 'b' },
+          ],
+        },
+      ])
+
+      await upsertWebshopOrders(supabase(), COMPANY, USER, [
+        makeUpsert({ external_id: 'a', ships_nothing: true }),
+        makeUpsert({ external_id: 'b' }),
+      ])
+
+      const payloads = mock.findCall('webshop_orders', 'insert')![0] as Record<string, unknown>[]
+      expect(payloads.map((p) => p.ships_nothing)).toEqual([true, false])
+    })
+
+    it('updates an unbooked row whose reading changed and nothing else', async () => {
+      mock.enqueueMany([{ data: [existingRow({ ships_nothing: false })] }, { data: [] }, { data: null }])
+
+      const result = await upsertWebshopOrders(supabase(), COMPANY, USER, [makeUpsert({ ships_nothing: true })])
+
+      expect(result).toMatchObject({ updated: 1, unchanged: 0 })
+      const update = mock.findCall('webshop_orders', 'update')![0] as Record<string, unknown>
+      expect(update.ships_nothing).toBe(true)
+    })
+
+    it('counts a row synced before the column as unchanged when nothing ships', async () => {
+      mock.enqueueMany([{ data: [existingRow()] }, { data: [] }])
+
+      const result = await upsertWebshopOrders(supabase(), COMPANY, USER, [makeUpsert({ ships_nothing: false })])
+
+      expect(result).toMatchObject({ updated: 0, unchanged: 1 })
+    })
+
+    it('leaves a booked row alone', async () => {
+      mock.enqueueMany([{ data: [existingRow({ journal_entry_id: 'je-1', ships_nothing: false })] }, { data: [] }])
+
+      const result = await upsertWebshopOrders(supabase(), COMPANY, USER, [makeUpsert({ ships_nothing: true })])
+
+      expect(result).toMatchObject({ updated: 0, unchanged: 1 })
+      expect(mock.findCall('webshop_orders', 'update')).toBeUndefined()
+    })
+  })
+
+  describe('billing address', () => {
+    const address = {
+      customer_address_line1: 'Storgatan 1',
+      customer_address_line2: 'Lgh 1102',
+      customer_postal_code: '111 22',
+      customer_city: 'Stockholm',
+    }
+    const noAddress = {
+      customer_address_line1: null,
+      customer_address_line2: null,
+      customer_postal_code: null,
+      customer_city: null,
+    }
+
+    it('stores it on insert, null when the platform does not send it', async () => {
+      mock.enqueueMany([
+        { data: [] },
+        { data: [] },
+        {
+          data: [
+            { id: 'new-1', external_id: 'a' },
+            { id: 'new-2', external_id: 'b' },
+          ],
+        },
+      ])
+
+      await upsertWebshopOrders(supabase(), COMPANY, USER, [
+        makeUpsert({ external_id: 'a', ...address }),
+        makeUpsert({ external_id: 'b' }),
+      ])
+
+      const payloads = mock.findCall('webshop_orders', 'insert')![0] as Record<string, unknown>[]
+      expect(payloads[0]).toMatchObject(address)
+      expect(payloads[1]).toMatchObject(noAddress)
+    })
+
+    it('fills it in on an unbooked row synced before the store sent it', async () => {
+      mock.enqueueMany([{ data: [existingRow(noAddress)] }, { data: [] }, { data: null }])
+
+      const result = await upsertWebshopOrders(supabase(), COMPANY, USER, [makeUpsert(address)])
+
+      expect(result).toMatchObject({ updated: 1, unchanged: 0 })
+      const update = mock.findCall('webshop_orders', 'update')![0] as Record<string, unknown>
+      expect(update).toMatchObject(address)
+    })
+
+    it('refreshes a corrected address on an unbooked row', async () => {
+      mock.enqueueMany([{ data: [existingRow(address)] }, { data: [] }, { data: null }])
+
+      const result = await upsertWebshopOrders(supabase(), COMPANY, USER, [
+        makeUpsert({ ...address, customer_address_line1: 'Storgatan 3' }),
+      ])
+
+      expect(result).toMatchObject({ updated: 1, unchanged: 0 })
+      const update = mock.findCall('webshop_orders', 'update')![0] as Record<string, unknown>
+      expect(update.customer_address_line1).toBe('Storgatan 3')
+    })
+
+    it('counts the same address as unchanged', async () => {
+      mock.enqueueMany([{ data: [existingRow(address)] }, { data: [] }])
+
+      const result = await upsertWebshopOrders(supabase(), COMPANY, USER, [makeUpsert(address)])
+
+      expect(result).toMatchObject({ updated: 0, unchanged: 1 })
+    })
+
+    it('leaves a booked row alone, like the other customer fields', async () => {
+      mock.enqueueMany([{ data: [existingRow({ journal_entry_id: 'je-1', ...noAddress })] }, { data: [] }])
+
+      const result = await upsertWebshopOrders(supabase(), COMPANY, USER, [makeUpsert(address)])
+
+      expect(result).toMatchObject({ updated: 0, unchanged: 1 })
+      expect(mock.findCall('webshop_orders', 'update')).toBeUndefined()
+    })
+  })
+
+  describe("the buyer's VAT number", () => {
+    it('stores it on insert, null when the platform does not send it', async () => {
+      mock.enqueueMany([
+        { data: [] },
+        { data: [] },
+        {
+          data: [
+            { id: 'new-1', external_id: 'a' },
+            { id: 'new-2', external_id: 'b' },
+          ],
+        },
+      ])
+
+      await upsertWebshopOrders(supabase(), COMPANY, USER, [
+        makeUpsert({ external_id: 'a', customer_vat_number: 'DE123456789' }),
+        makeUpsert({ external_id: 'b' }),
+      ])
+
+      const payloads = mock.findCall('webshop_orders', 'insert')![0] as Record<string, unknown>[]
+      expect(payloads[0].customer_vat_number).toBe('DE123456789')
+      expect(payloads[1].customer_vat_number).toBeNull()
+    })
+
+    it('fills it in on an unbooked row synced before it was read', async () => {
+      mock.enqueueMany([{ data: [existingRow({ customer_vat_number: null })] }, { data: [] }, { data: null }])
+
+      const result = await upsertWebshopOrders(supabase(), COMPANY, USER, [
+        makeUpsert({ customer_vat_number: 'DE123456789' }),
+      ])
+
+      expect(result).toMatchObject({ updated: 1, unchanged: 0 })
+      const update = mock.findCall('webshop_orders', 'update')![0] as Record<string, unknown>
+      expect(update.customer_vat_number).toBe('DE123456789')
+    })
+
+    it('counts the same number as unchanged', async () => {
+      mock.enqueueMany([{ data: [existingRow({ customer_vat_number: 'DE123456789' })] }, { data: [] }])
+
+      const result = await upsertWebshopOrders(supabase(), COMPANY, USER, [
+        makeUpsert({ customer_vat_number: 'DE123456789' }),
+      ])
+
+      expect(result).toMatchObject({ updated: 0, unchanged: 1 })
+    })
+
+    it('leaves a booked row alone, like the other customer fields', async () => {
+      mock.enqueueMany([{ data: [existingRow({ journal_entry_id: 'je-1', customer_vat_number: null })] }, { data: [] }])
+
+      const result = await upsertWebshopOrders(supabase(), COMPANY, USER, [
+        makeUpsert({ customer_vat_number: 'DE123456789' }),
+      ])
+
+      expect(result).toMatchObject({ updated: 0, unchanged: 1 })
+      expect(mock.findCall('webshop_orders', 'update')).toBeUndefined()
+    })
+  })
+
+  describe('the taxed country a WooCommerce row carries', () => {
+    // The sync now: the destination, with the billing country beside the address.
+    const taxed = { customer_country: 'DE', customer_country_taxed: true, customer_address_country: 'SE' }
+    // Synced before: the billing country, no reading, no address country.
+    const billing = { customer_country: 'SE', customer_country_taxed: false, customer_address_country: null }
+
+    it('stores the reading and the billing country on insert, false and null when not sent', async () => {
+      mock.enqueueMany([
+        { data: [] },
+        { data: [] },
+        {
+          data: [
+            { id: 'new-1', external_id: 'a' },
+            { id: 'new-2', external_id: 'b' },
+          ],
+        },
+      ])
+
+      await upsertWebshopOrders(supabase(), COMPANY, USER, [
+        makeUpsert({ external_id: 'a', ...taxed }),
+        makeUpsert({ external_id: 'b' }),
+      ])
+
+      const payloads = mock.findCall('webshop_orders', 'insert')![0] as Record<string, unknown>[]
+      expect(payloads[0]).toMatchObject(taxed)
+      expect(payloads[1]).toMatchObject({ customer_country_taxed: false, customer_address_country: null })
+    })
+
+    it('replaces the billing country of an unbooked row with the destination', async () => {
+      mock.enqueueMany([{ data: [existingRow(billing)] }, { data: [] }, { data: null }])
+
+      const result = await upsertWebshopOrders(supabase(), COMPANY, USER, [makeUpsert(taxed)])
+
+      expect(result).toMatchObject({ updated: 1, unchanged: 0 })
+      const update = mock.findCall('webshop_orders', 'update')![0] as Record<string, unknown>
+      expect(update).toMatchObject(taxed)
+    })
+
+    it('marks an unbooked row whose goods went to its billing country, though the country is the same', async () => {
+      mock.enqueueMany([{ data: [existingRow(billing)] }, { data: [] }, { data: null }])
+
+      const result = await upsertWebshopOrders(supabase(), COMPANY, USER, [
+        makeUpsert({ customer_country: 'SE', customer_country_taxed: true, customer_address_country: 'SE' }),
+      ])
+
+      expect(result).toMatchObject({ updated: 1, unchanged: 0 })
+      const update = mock.findCall('webshop_orders', 'update')![0] as Record<string, unknown>
+      expect(update).toMatchObject({ customer_country: 'SE', customer_country_taxed: true })
+    })
+
+    it('counts a row synced with the same reading as unchanged', async () => {
+      mock.enqueueMany([{ data: [existingRow(taxed)] }, { data: [] }])
+
+      const result = await upsertWebshopOrders(supabase(), COMPANY, USER, [makeUpsert(taxed)])
+
+      expect(result).toMatchObject({ updated: 0, unchanged: 1 })
+    })
+
+    it('keeps the billing country a booked row was booked with, and says so', async () => {
+      mock.enqueueMany([{ data: [existingRow({ journal_entry_id: 'je-1', ...billing })] }, { data: [] }])
+
+      const result = await upsertWebshopOrders(supabase(), COMPANY, USER, [makeUpsert(taxed)])
+
+      expect(result).toMatchObject({ updated: 0, unchanged: 1 })
+      expect(mock.findCall('webshop_orders', 'update')).toBeUndefined()
+    })
+
+    it('fills in a booked row without a country with the destination and its reading', async () => {
+      mock.enqueueMany([
+        { data: [existingRow({ journal_entry_id: 'je-1', customer_country: null, customer_country_taxed: false })] },
+        { data: [] },
+        { data: null }, // safe-field update
+      ])
+
+      await upsertWebshopOrders(supabase(), COMPANY, USER, [makeUpsert(taxed)])
+
+      const update = mock.findCall('webshop_orders', 'update')![0] as Record<string, unknown>
+      expect(update).toMatchObject({ customer_country: 'DE', customer_country_taxed: true })
+      expect(update).not.toHaveProperty('customer_address_country')
+    })
+  })
+
+  it('fills in the country on a booked row that has none (crm#1032)', async () => {
+    mock.enqueueMany([
+      { data: [existingRow({ journal_entry_id: 'je-1', customer_country: null })] },
+      { data: [] },
+      { data: null }, // safe-field update
+    ])
+
+    const result = await upsertWebshopOrders(supabase(), COMPANY, USER, [
+      makeUpsert({ customer_country: 'DK' }),
+    ])
+
+    expect(result).toMatchObject({ updated: 1, unchanged: 0, frozenFlagged: 0 })
+    const update = mock.findCall('webshop_orders', 'update')![0] as Record<string, unknown>
+    expect(update.customer_country).toBe('DK')
+    expect(update).not.toHaveProperty('remote_changed_after_freeze')
+    expect(update).not.toHaveProperty('total')
+  })
+
+  it('never changes the country a booked row already has', async () => {
+    mock.enqueueMany([
+      { data: [existingRow({ journal_entry_id: 'je-1', customer_country: 'DK' })] },
+      { data: [] },
+    ])
+
+    const result = await upsertWebshopOrders(supabase(), COMPANY, USER, [
+      makeUpsert({ customer_country: 'DE' }),
+    ])
+
+    expect(result).toMatchObject({ updated: 0, unchanged: 1 })
+    expect(mock.findCall('webshop_orders', 'update')).toBeUndefined()
+  })
+
+  it('never clears the country of a booked row when the store withholds it', async () => {
+    mock.enqueueMany([
+      { data: [existingRow({ invoice_id: 'inv-1', customer_country: 'NO' })] },
+      { data: [] },
+      { data: null }, // safe-field update
+    ])
+
+    await upsertWebshopOrders(supabase(), COMPANY, USER, [
+      makeUpsert({ customer_country: null, status: 'completed' }),
+    ])
+
+    const update = mock.findCall('webshop_orders', 'update')![0] as Record<string, unknown>
+    expect(update.status).toBe('completed')
+    expect(update).not.toHaveProperty('customer_country')
+  })
+
+  it('leaves total_sek null when the exchange rate cannot resolve', async () => {
+    mock.enqueueMany([
+      { data: [] },
+      { data: [] },
+      { data: [{ id: 'new-1', external_id: 'woo_butik.example.se_order_1001' }] },
+    ])
+
+    await upsertWebshopOrders(supabase(), COMPANY, USER, [
+      makeUpsert({ currency: 'ISK', total: 900 }),
+    ])
+
+    const payload = (mock.findCall('webshop_orders', 'insert')![0] as Record<string, unknown>[])[0]
+    expect(payload.total_sek).toBeNull()
+    expect(payload.exchange_rate).toBeNull()
+  })
+
+  it('converts non-SEK totals with the fetched rate', async () => {
+    mock.enqueueMany([
+      { data: [] },
+      { data: [] },
+      { data: [{ id: 'new-1', external_id: 'woo_butik.example.se_order_1001' }] },
+    ])
+
+    await upsertWebshopOrders(supabase(), COMPANY, USER, [
+      makeUpsert({ currency: 'EUR', total: 100, total_tax: 20 }),
+    ])
+
+    const payload = (mock.findCall('webshop_orders', 'insert')![0] as Record<string, unknown>[])[0]
+    expect(payload.total_sek).toBe(1150)
+    expect(payload.exchange_rate).toBe(11.5)
+  })
+
+  it('heals an unbooked row stored with a currency symbol once the sync sends the code', async () => {
+    // A store plugin wrote the HTML-encoded SEK symbol into the order
+    // currency; the row landed with that string and no SEK amount. The next
+    // sync maps it to SEK, and the currency plus everything derived from it
+    // is rewritten.
+    mock.enqueueMany([
+      {
+        data: [existingRow({ currency: '&#107;&#114;', total_sek: null, exchange_rate: null })],
+      },
+      { data: [] },
+      { data: null }, // update
+    ])
+
+    const result = await upsertWebshopOrders(supabase(), COMPANY, USER, [makeUpsert()])
+
+    expect(result).toMatchObject({ updated: 1, unchanged: 0, frozenFlagged: 0 })
+    const update = mock.findCall('webshop_orders', 'update')![0] as Record<string, unknown>
+    expect(update).toMatchObject({ currency: 'SEK', total_sek: 500, exchange_rate: 1 })
+  })
+
+  it('never rewrites the currency of a booked row stored with a currency symbol', async () => {
+    mock.enqueueMany([
+      { data: [existingRow({ currency: '&#107;&#114;', journal_entry_id: 'je-1' })] },
+      { data: [] },
+      { data: null }, // safe-field update (drift flag)
+    ])
+
+    const result = await upsertWebshopOrders(supabase(), COMPANY, USER, [makeUpsert()])
+
+    expect(result.frozenFlagged).toBe(1)
+    const update = mock.findCall('webshop_orders', 'update')![0] as Record<string, unknown>
+    expect(update.remote_changed_after_freeze).toBe(true)
+    expect(update).not.toHaveProperty('currency')
+    expect(update).not.toHaveProperty('total_sek')
+  })
+
+  it('surfaces select errors without throwing', async () => {
+    mock.enqueueMany([{ data: null, error: { message: 'boom', code: '500' } }])
+
+    const result = await upsertWebshopOrders(supabase(), COMPANY, USER, [makeUpsert()])
+
+    expect(result.errors).toBe(1)
+    expect(result.firstError?.message).toBe('boom')
+  })
+})
+
+describe('removeWebshopOrders', () => {
+  let mock: ReturnType<typeof createQueuedMockSupabase>
+  const supabase = () => mock.supabase as unknown as SupabaseClient
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    mock = createQueuedMockSupabase()
+  })
+
+  it('deletes unfrozen rows and reports the count', async () => {
+    mock.enqueueMany([
+      { data: [{ id: 'row-1' }, { id: 'row-2' }] }, // unfrozen candidates
+      { data: [] }, // no frozen refund children
+      { data: [{ id: 'row-1' }, { id: 'row-2' }] }, // delete
+    ])
+
+    const result = await removeWebshopOrders(supabase(), COMPANY, [
+      'woo_butik.example.se_order_1001',
+      'woo_butik.example.se_order_1002',
+    ])
+
+    expect(result).toEqual({ removed: 2, errors: 0 })
+    expect(mock.findCall('webshop_orders', 'delete')).toBeDefined()
+    // The freeze guards run on the candidate select AND are repeated on the
+    // delete statement itself: a row frozen between the two round trips must
+    // survive (TOCTOU skeptic finding).
+    const guardColumns = [
+      'journal_entry_id',
+      'invoice_id',
+      'manually_booked_at',
+      'legacy_transaction_id',
+    ]
+    expect(mock.findCalls('webshop_orders', 'is').map((args) => args[0])).toEqual([
+      ...guardColumns,
+      ...guardColumns,
+    ])
+    // Paid rows are never deleted, on both statements.
+    expect(
+      mock.findCalls('webshop_orders', 'eq').filter((args) => args[0] === 'is_paid'),
+    ).toEqual([
+      ['is_paid', false],
+      ['is_paid', false],
+    ])
+  })
+
+  it('does nothing when no unfrozen row matches', async () => {
+    mock.enqueueMany([{ data: [] }])
+
+    const result = await removeWebshopOrders(supabase(), COMPANY, [
+      'woo_butik.example.se_order_1001',
+    ])
+
+    expect(result).toEqual({ removed: 0, errors: 0 })
+    expect(mock.findCall('webshop_orders', 'delete')).toBeUndefined()
+  })
+
+  it('spares a parent whose refund child is frozen (delete would cascade)', async () => {
+    mock.enqueueMany([
+      { data: [{ id: 'row-1' }, { id: 'row-2' }] },
+      { data: [{ parent_order_id: 'row-1' }] }, // row-1 has a booked refund
+      { data: [{ id: 'row-2' }] },
+    ])
+
+    const result = await removeWebshopOrders(supabase(), COMPANY, [
+      'woo_butik.example.se_order_1001',
+      'woo_butik.example.se_order_1002',
+    ])
+
+    expect(result).toEqual({ removed: 1, errors: 0 })
+    const deleteIn = mock
+      .findCalls('webshop_orders', 'in')
+      .find((args) => args[0] === 'id')
+    expect(deleteIn?.[1]).toEqual(['row-2'])
+  })
+
+  it('surfaces delete errors without throwing', async () => {
+    mock.enqueueMany([
+      { data: [{ id: 'row-1' }] },
+      { data: [] },
+      { data: null, error: { message: 'boom', code: '500' } },
+    ])
+
+    const result = await removeWebshopOrders(supabase(), COMPANY, [
+      'woo_butik.example.se_order_1001',
+    ])
+
+    expect(result.removed).toBe(0)
+    expect(result.errors).toBe(1)
+    expect(result.firstError?.message).toBe('boom')
+  })
+
+  it('returns immediately on an empty id list', async () => {
+    const result = await removeWebshopOrders(supabase(), COMPANY, [])
+    expect(result).toEqual({ removed: 0, errors: 0 })
+  })
+})

@@ -1,0 +1,26 @@
+{
+  "id": "ad-costs",
+  "sector": "general",
+  "exportName": "adCostsExtension",
+  "entryPoint": "@/extensions/general/ad-costs",
+  "workspace": "@/components/extensions/general/AdCostsWorkspace",
+  "requiredEnvVars": ["GOOGLE_ADS_CLIENT_ID", "GOOGLE_ADS_CLIENT_SECRET", "GOOGLE_ADS_DEVELOPER_TOKEN", "META_APP_ID", "META_APP_SECRET"],
+  "optionalEnvVars": [],
+  "npmDependencies": [],
+  "definition": {
+    "name": "Annonskostnader",
+    "category": "import",
+    "icon": "Briefcase",
+    "dataPattern": "manual",
+    "hasOwnData": true,
+    "description": "Kostnaden i Google Ads och Meta per kampanj och månad",
+    "longDescription": "Koppla bolagets Google Ads- och Meta-konton med läsbehörighet. Kostnaden hämtas per kampanj och månad, så att den går att stämma av mot fakturorna. Vid månadsskiftet kan du skapa ett förslag på verifikat för upplupen annonskostnad, som du granskar och godkänner innan något bokförs.",
+    "quickAction": {
+      "label": "Annonskostnader",
+      "description": "Google Ads och Meta per kampanj",
+      "icon": "Briefcase",
+      "href": "/e/general/ad-costs",
+      "order": 60
+    }
+  }
+}

@@ -1,0 +1,29 @@
+{
+  "name": "gnubok-mcp",
+  "version": "1.2.0",
+  "description": "Connect Claude Desktop to your Accounted bookkeeping account",
+  "bin": {
+    "gnubok-mcp": "./index.mjs"
+  },
+  "type": "module",
+  "license": "MIT",
+  "keywords": [
+    "mcp",
+    "gnubok",
+    "bookkeeping",
+    "claude",
+    "accounting"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/erp-mafia/accounted.git",
+    "directory": "packages/gnubok-mcp"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "files": [
+    "index.mjs",
+    "README.md"
+  ]
+}
