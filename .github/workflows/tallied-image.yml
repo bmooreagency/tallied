@@ -45,3 +45,17 @@ jobs:
             ghcr.io/bmooreagency/tallied:${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      # The package is private; the server fetches this artifact through a
+      # short-lived signed URL instead, so no GitHub token lives on the server.
+      - name: Save image for the server
+        env:
+          SHA: ${{ github.sha }}
+        run: |
+          docker pull "ghcr.io/bmooreagency/tallied:$SHA"
+          docker save "ghcr.io/bmooreagency/tallied:$SHA" | gzip -1 > tallied-image.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tallied-image
+          path: tallied-image.tar.gz
+          retention-days: 3
+          compression-level: 0
