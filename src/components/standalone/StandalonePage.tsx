@@ -4,6 +4,7 @@ import { DocumentTextIcon } from '@/components/icons'
 import { StandaloneBrand } from '@/components/standalone/StandaloneBrand'
 import { BrandWordmark } from '@/components/branding/BrandWordmark'
 import { SourceCodeFooter } from '@/components/branding/SourceCodeFooter'
+import { Arstid } from '@/components/standalone/Arstid'
 
 /**
  * The one frame for every page outside the app shell (canvas "Utanför
@@ -57,6 +58,30 @@ export function StandalonePage({
   className?: string
   busy?: boolean
 }) {
+  if (hero) return (
+    // The front door in Bmoore's login standard (Jim 2026-12-12, same as MoodDo/OuiWill): dark, the season's
+    // photo on top (left on a computer), falling snow/leaves over everything. public/arstid.js sets photo and draws.
+    <div className="dark relative isolate flex min-h-dvh flex-col bg-background text-foreground md:flex-row">
+      <div className="relative h-[38dvh] min-h-[220px] overflow-hidden md:sticky md:top-0 md:h-dvh md:flex-[1.2]">
+        <div data-arstid-bild="" aria-hidden="true" suppressHydrationWarning className="h-full w-full bg-cover bg-[position:60%_center]" />
+        <div aria-hidden="true" className="absolute inset-0 bg-linear-to-b from-transparent from-35% to-background md:bg-linear-to-r md:from-55%" />
+        <small data-arstid-foto="" suppressHydrationWarning className="absolute left-3 top-3 text-[11px] text-white/75 [text-shadow:0_1px_2px_rgba(0,0,0,.5)] after:content-[attr(data-arstid-foto)] md:top-auto md:bottom-3" />
+      </div>
+      <canvas data-arstid="" suppressHydrationWarning className="text-white" />
+      <Arstid />
+      <div className="relative z-[1] -mt-12 flex flex-1 flex-col items-center pt-2 md:mt-0 md:justify-center md:px-12 md:py-10">
+        {brand && <BrandWordmark size="hero" className="px-4 text-strong sm:px-0" />}
+        <main
+          aria-busy={busy || undefined}
+          className={cn('w-full animate-slide-up px-4 pb-8 pt-4 sm:rounded-xl sm:bg-background sm:p-6 sm:shadow-panel', brand && 'sm:mt-6', WIDTH[width], className)}
+        >
+          {children}
+        </main>
+        {below && <div className={cn('flex w-full flex-col gap-3 px-4 pb-6 text-center sm:mt-4 sm:px-0 sm:pb-0', WIDTH[width])}>{below}</div>}
+      </div>
+    </div>
+  )
+
   return (
     <div
       className={cn(
